@@ -1,0 +1,972 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#111111">
+<title>HAKO</title>
+<style>
+:root{
+  --bg:#111112;--panel:#1b1b1d;--line:#2c2c30;--fg:#f3efe6;--mut:#9c978c;--ac:#f2a33a;--acInk:#1a1206;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;color:var(--fg);
+  font-family:system-ui,-apple-system,"Hiragino Sans","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;
+  -webkit-user-select:none;user-select:none;overscroll-behavior:none}
+canvas#c{display:block;position:fixed;inset:0;width:100%;height:100%;touch-action:none}
+#boot{position:fixed;inset:0;overflow:auto;background:var(--bg);display:flex;justify-content:center;
+  padding:max(24px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom))}
+#boot .wrap{width:100%;max-width:520px;margin:auto 0}
+.mark{display:flex;align-items:baseline;gap:12px}
+.mark b{font-size:40px;letter-spacing:.32em;font-weight:800}
+.mark span{color:var(--mut);font-size:13px;letter-spacing:.08em}
+.lead{font-size:15px;line-height:1.75;color:#d9d4c8;margin:18px 0 22px}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.seg button{all:unset;cursor:pointer;border:1px solid var(--line);border-radius:14px;padding:14px 14px 12px;background:var(--panel)}
+.seg button b{display:block;font-size:15px;margin-bottom:4px}
+.seg button small{color:var(--mut);font-size:12px;line-height:1.5;display:block}
+.seg button[aria-pressed="true"]{border-color:var(--ac);box-shadow:inset 0 0 0 1px var(--ac)}
+.steps{margin:22px 0 0;padding:0;list-style:none;border-top:1px solid var(--line)}
+.steps li{display:grid;grid-template-columns:28px 1fr;gap:8px;padding:12px 0;border-bottom:1px solid var(--line);font-size:13.5px;line-height:1.6;color:#d9d4c8}
+.steps li i{font-style:normal;color:var(--ac);font-weight:700;font-variant-numeric:tabular-nums}
+#go{all:unset;cursor:pointer;display:block;text-align:center;margin-top:22px;width:100%;padding:16px 0;border-radius:14px;background:var(--ac);color:var(--acInk);font-weight:800;font-size:16px;letter-spacing:.04em}
+#go:disabled{opacity:.6}
+#msg{min-height:20px;margin-top:12px;font-size:13px;color:#f08a7a;line-height:1.6}
+#rot{position:fixed;inset:0;display:none;align-items:center;justify-content:center;text-align:center;background:#000;color:var(--fg);font-size:15px;line-height:1.8;padding:24px}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay style="position:fixed;width:2px;height:2px;opacity:0;pointer-events:none"></video>
+<canvas id="c"></canvas>
+
+<div id="boot"><div class="wrap">
+  <div class="mark"><b>HAKO</b><span>SMARTPHONE VR</span></div>
+  <p class="lead">スマホをケースに入れて、手で触れる立体空間を遊ぶアプリです。背面カメラで手の骨格を認識し、親指と人差し指で「つまむ」と操作できます。</p>
+  <div class="seg" role="group">
+    <button id="mVR" aria-pressed="true"><b>ケースで見る</b><small>左右の目に別々の映像。レンズの歪みも補正します</small></button>
+    <button id="mFlat" aria-pressed="false"><b>画面で試す</b><small>ケースなしで動作確認。ドラッグで見回せます</small></button>
+  </div>
+  <ol class="steps">
+    <li><i>01</i><span>横向きにして、画面中央の線をケースの仕切りに合わせて差し込みます。</span></li>
+    <li><i>02</i><span>手をカメラの前に出し、親指と人差し指をつまむと決定。手が見えないときは、見つめて待つと決定できます。</span></li>
+    <li><i>03</i><span>ぼやける・二重に見えるときは、ホームの「調整」で瞳孔間距離と画面幅を合わせてください。</span></li>
+  </ol>
+  <button id="go">はじめる</button>
+  <div id="msg"></div>
+</div></div>
+<div id="rot">横向きにしてください</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+let VR_MODE = location.hash !== '#flat';
+const setMode = vr => { VR_MODE = vr; $('mVR').setAttribute('aria-pressed', vr); $('mFlat').setAttribute('aria-pressed', !vr); };
+$('mVR').onclick = () => setMode(true);
+$('mFlat').onclick = () => setMode(false);
+setMode(VR_MODE);
+
+/* =========================================================
+   設定(すべて S に集約。変更は setS() 経由で保存・通知)
+   将来の iPad からの遠隔設定は HAKO.set(key, value) を呼ぶだけで済む
+   ========================================================= */
+const DEF = {
+  ipd: 63, screenW: 0, lensY: 0, dist: 1, ca: .012,
+  camFov: 66, ptDist: .65, depthK: 1, dwell: 1.2,
+  bright: 1, scale: 1, guide: 0
+};
+const S = Object.assign({}, DEF);
+try { Object.assign(S, JSON.parse(localStorage.getItem('hako.settings') || '{}')); } catch (e) {}
+const subs = [];
+let bc = null;
+function setS(k, v, remote) {
+  S[k] = v; S._v = (S._v || 0) + 1;
+  try { localStorage.setItem('hako.settings', JSON.stringify(Object.fromEntries(Object.keys(DEF).map(q => [q, S[q]])))); } catch (e) {}
+  subs.forEach(f => f(k, v));
+  if (!remote && bc) try { bc.postMessage({ type: 'set', key: k, value: v }); } catch (e) {}
+}
+try { bc = new BroadcastChannel('hako-settings'); bc.onmessage = e => { const m = e.data; if (m && m.type === 'set' && m.key in DEF) setS(m.key, m.value, true); }; } catch (e) {}
+window.HAKO = { get: () => Object.assign({}, S), set: (k, v) => setS(k, v, true), subscribe: f => subs.push(f), defaults: DEF };
+
+/* ---------- 起動 ---------- */
+$('go').onclick = async () => {
+  const go = $('go'); go.disabled = true; go.textContent = '準備しています…';
+  let camErr = '';
+  try { if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission) await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+    $('v').srcObject = st; await $('v').play();
+  } catch (e) { camErr = 'カメラを使えません。手の認識とパススルーはオフになります(視線とタップで操作できます)。'; }
+  if (VR_MODE) {
+    try { await document.documentElement.requestFullscreen(); } catch (e) {}
+    try { await screen.orientation.lock('landscape'); } catch (e) {}
+  }
+  Sound.init();
+  $('boot').style.display = 'none';
+  start(camErr);
+};
+
+/* ---------- 効果音(WebAudioで合成。外部ファイルなし) ---------- */
+const Sound = {
+  ctx: null,
+  init() { try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} },
+  tone(f0, f1, dur, vol, type) {
+    const c = this.ctx; if (!c) return;
+    const o = c.createOscillator(), g = c.createGain(), t = c.currentTime;
+    o.type = type || 'sine'; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(g).connect(c.destination); o.start(t); o.stop(t + dur + .02);
+  },
+  hover() { this.tone(1800, 1600, .03, .025, 'triangle'); },
+  click() { this.tone(900, 500, .07, .08, 'triangle'); },
+  pop(p) { this.tone(500 + p * 400, 1400 + p * 600, .09, .12); this.tone(2400, 900, .05, .03, 'square'); },
+  done() { [523, 659, 784].forEach((f, i) => setTimeout(() => this.tone(f, f, .25, .06, 'triangle'), i * 110)); }
+};
+
+/* ---------- One Euro フィルタ(手のブレを抑えつつ遅延を小さく) ---------- */
+class OneEuro {
+  constructor(minCut, beta) { this.mc = minCut; this.b = beta; this.x = null; this.dx = 0; this.t = 0; }
+  f(x, t) {
+    if (this.x === null) { this.x = x; this.t = t; return x; }
+    const dt = Math.max(1e-3, t - this.t); this.t = t;
+    const a = c => 1 / (1 + 1 / (2 * Math.PI * c * dt));
+    const dx = (x - this.x) / dt; this.dx += a(1) * (dx - this.dx);
+    this.x += a(this.mc + this.b * Math.abs(this.dx)) * (x - this.x);
+    return this.x;
+  }
+  reset() { this.x = null; this.dx = 0; }
+}
+
+function start(camErr) {
+/* =========================================================
+   レンダラ・シーン
+   ========================================================= */
+const canvas = $('c'), video = $('v'), hasCam = !!video.srcObject;
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight, false);
+renderer.autoClear = false;
+const scene = new THREE.Scene();
+const NECK = new THREE.Vector3(0, 1.45, 0);
+const head = new THREE.Object3D(); head.position.copy(NECK); scene.add(head);
+// 首を中心に頭が回る(首モデル)。目は首から上に7.5cm・前に8cm
+const EYE_OFF = new THREE.Vector3(0, .075, -.08);
+const eyeL = new THREE.PerspectiveCamera(), eyeR = new THREE.PerspectiveCamera(), mono = new THREE.PerspectiveCamera(70, 1, .03, 80);
+[eyeL, eyeR, mono].forEach(c => { c.near = .03; c.far = 80; head.add(c); });
+mono.position.copy(EYE_OFF);
+
+scene.add(new THREE.HemisphereLight(0xfff4e6, 0x3a3f4a, 1.05));
+const sun = new THREE.DirectionalLight(0xffffff, .75); sun.position.set(.6, 2.5, 1.2); scene.add(sun);
+
+const tmpV = new THREE.Vector3(), tmpV2 = new THREE.Vector3(), tmpQ = new THREE.Quaternion();
+function eyeCenter(out) { return head.localToWorld(out.copy(EYE_OFF)); }
+function headYaw() { tmpV.set(0, 0, -1).applyQuaternion(head.quaternion); return Math.atan2(-tmpV.x, -tmpV.z); }
+function placeFront(obj, dist, dyaw, dy) {
+  const y = headYaw() + (dyaw || 0), e = eyeCenter(new THREE.Vector3());
+  obj.position.set(e.x - Math.sin(y) * dist, e.y + (dy || 0), e.z - Math.cos(y) * dist);
+  obj.lookAt(e);
+}
+
+/* ---------- VR空間(パススルーOFFのとき) ---------- */
+const env = new THREE.Group(); scene.add(env);
+env.add(new THREE.Mesh(new THREE.SphereGeometry(40, 32, 16), new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false,
+  vertexShader: 'varying vec3 p;void main(){p=normalize(position);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
+  fragmentShader: 'varying vec3 p;void main(){float h=p.y;vec3 top=vec3(.10,.12,.17),hor=vec3(.36,.33,.31),gnd=vec3(.07,.07,.08);' +
+    'vec3 c=h>0.?mix(hor,top,pow(h,.55)):mix(hor*.6,gnd,pow(-h,.4));c+=vec3(.25,.16,.06)*exp(-abs(h)*14.)*.6;gl_FragColor=vec4(c,1.);}'
+})));
+const floor = new THREE.Mesh(new THREE.CircleGeometry(30, 64), new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  vertexShader: 'varying vec2 w;void main(){vec4 q=modelMatrix*vec4(position,1.);w=q.xz;gl_Position=projectionMatrix*viewMatrix*q;}',
+  fragmentShader: 'varying vec2 w;void main(){vec2 g=abs(fract(w*2.)-.5)/fwidth(w*2.);float l=1.-min(min(g.x,g.y),1.);' +
+    'float d=length(w);float fade=exp(-d*.12);vec3 c=mix(vec3(.11,.11,.12),vec3(.55,.5,.42),l*.55);gl_FragColor=vec4(c,(.9)*fade+.05);}',
+  extensions: { derivatives: true }
+}));
+floor.rotation.x = -Math.PI / 2; env.add(floor);
+// 遠くの柱:奥行きの手がかりになる
+const pillarMat = new THREE.MeshStandardMaterial({ color: 0x8a8378, roughness: .9 });
+for (let i = 0; i < 14; i++) {
+  const a = i / 14 * Math.PI * 2, r = 7 + (i % 3) * 3, h = 1.5 + (i * 37 % 5) * .7;
+  const m = new THREE.Mesh(new THREE.BoxGeometry(.5, h, .5), pillarMat); m.position.set(Math.sin(a) * r, h / 2, Math.cos(a) * r); env.add(m);
+}
+
+/* ---------- パススルー(カメラ映像を、手の距離あたりの面に投影) ---------- */
+let passthru = hasCam;
+const vTex = hasCam ? new THREE.VideoTexture(video) : null;
+const ptPlane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: vTex, depthTest: false, depthWrite: false }));
+ptPlane.renderOrder = -10; head.add(ptPlane);
+function camSide() { const a = (screen.orientation && screen.orientation.angle) || window.orientation || 90; return (a === 90) ? -1 : 1; }
+const CAM_POS = new THREE.Vector3();
+function camGeom() {
+  const vw = video.videoWidth || 16, vh = video.videoHeight || 9, hf = S.camFov * Math.PI / 180;
+  const tx = Math.tan(hf / 2), ty = tx * vh / vw;
+  CAM_POS.set(camSide() * .055, EYE_OFF.y + camSide() * -.015, EYE_OFF.z - .065);
+  return { tx, ty, aspect: vw / vh };
+}
+function updatePassthrough() {
+  ptPlane.visible = passthru; env.visible = !passthru;
+  if (!passthru) return;
+  const g = camGeom(), d = S.ptDist;
+  ptPlane.position.set(CAM_POS.x, CAM_POS.y, CAM_POS.z - d);
+  ptPlane.scale.set(2 * d * g.tx, 2 * d * g.ty, 1);
+}
+
+/* =========================================================
+   立体視:片目ごとの軸外投影 + レンズ歪みの逆補正 + 色収差補正
+   ========================================================= */
+const LENS_F = 45, K1 = .34, K2 = .55, VIS_R = .9;   // 焦点距離(mm)・歪み係数・レンズ越しに見える範囲(tan)
+const rtOpt = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: true };
+const rtL = new THREE.WebGLRenderTarget(16, 16, rtOpt), rtR = new THREE.WebGLRenderTarget(16, 16, rtOpt);
+const post = new THREE.ShaderMaterial({
+  depthTest: false, depthWrite: false,
+  uniforms: {
+    tL: { value: rtL.texture }, tR: { value: rtR.texture }, res: { value: new THREE.Vector2() }, mmpp: { value: .1 },
+    ipd: { value: 63 }, lensY: { value: 0 }, F: { value: LENS_F }, K: { value: new THREE.Vector2(K1, K2) }, ca: { value: .01 },
+    frL: { value: new THREE.Vector4() }, frR: { value: new THREE.Vector4() }, bright: { value: 1 }, guide: { value: 0 }
+  },
+  vertexShader: 'void main(){gl_Position=vec4(position.xy,0.,1.);}',
+  fragmentShader: `
+    uniform sampler2D tL,tR;uniform vec2 res,K;uniform float mmpp,ipd,lensY,F,ca,bright,guide;uniform vec4 frL,frR;
+    vec3 samp(float eye,vec2 t,vec4 fr){vec2 uv=(t-fr.xz)/(fr.yw-fr.xz);
+      if(uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.)return vec3(0.);
+      return eye<.5?texture2D(tL,uv).rgb:texture2D(tR,uv).rgb;}
+    void main(){
+      vec2 px=gl_FragCoord.xy;float eye=step(res.x*.5,px.x);
+      vec2 mm=(px-res*.5)*mmpp;
+      vec2 lc=vec2(mix(-ipd*.5,ipd*.5,eye),lensY);
+      vec2 d=(mm-lc)/F;
+      float r2=dot(d,d),g=1.+K.x*r2+K.y*r2*r2;
+      vec4 fr=eye<.5?frL:frR;
+      vec3 c;
+      c.r=samp(eye,d*g*(1.+ca),fr).r;
+      c.g=samp(eye,d*g,fr).g;
+      c.b=samp(eye,d*g*(1.-ca),fr).b;
+      float rr=length(d);c*=smoothstep(${VIS_R.toFixed(2)},${(VIS_R - .12).toFixed(2)},rr);
+      if(guide>.5){float cl=1.-smoothstep(1.,2.5,abs(px.x-res.x*.5));
+        vec2 q=abs(mm-lc);float cr=(1.-smoothstep(.15,.45,min(q.x,q.y)))*step(max(q.x,q.y),6.);
+        c=mix(c,vec3(1.,.64,.23),max(cl,cr));}
+      gl_FragColor=vec4(c*bright,1.);
+    }`
+});
+const postScene = new THREE.Scene(), postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), post); postQuad.frustumCulled = false; postScene.add(postQuad);
+
+function screenWmm() { return S.screenW || Math.round(Math.max(innerWidth, innerHeight) * .163); }
+const distort = (x, y) => { const r2 = x * x + y * y, g = 1 + K1 * S.dist * r2 + K2 * S.dist * r2 * r2; return [x * g, y * g]; };
+// 片目ぶんの画面領域(レンズ中心基準)の端を歪ませて、描画すべき視野(非対称)を求める
+function eyeFrustum(eye, W, H, mmpp) {
+  const lc = (eye ? 1 : -1) * S.ipd / 2;
+  const x0 = (eye ? 0 : -W / 2) * mmpp - lc, x1 = (eye ? W / 2 : 0) * mmpp - lc;
+  const y0 = -H / 2 * mmpp - S.lensY, y1 = H / 2 * mmpp - S.lensY;
+  let l = 0, r = 0, b = 0, t = 0;
+  for (let i = 0; i <= 24; i++) {
+    const s = i / 24;
+    [[x0 + (x1 - x0) * s, y0], [x0 + (x1 - x0) * s, y1], [x0, y0 + (y1 - y0) * s], [x1, y0 + (y1 - y0) * s]].forEach(([mx, my]) => {
+      let dx = mx / LENS_F, dy = my / LENS_F; const rr = Math.hypot(dx, dy);
+      if (rr > VIS_R) { dx *= VIS_R / rr; dy *= VIS_R / rr; }
+      const [tx, ty] = distort(dx, dy);
+      l = Math.min(l, tx); r = Math.max(r, tx); b = Math.min(b, ty); t = Math.max(t, ty);
+    });
+  }
+  const c = v => Math.max(-1.9, Math.min(1.9, v));
+  return [c(l), c(r), c(b), c(t)];
+}
+function setEye(cam, fr) {
+  const n = cam.near;
+  cam.projectionMatrix.makePerspective(fr[0] * n, fr[1] * n, fr[3] * n, fr[2] * n, n, cam.far);
+  cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+}
+
+/* =========================================================
+   頭の向き(ジャイロ)/ドラッグ
+   ========================================================= */
+let ori = null, yawOff = 0, dragYaw = 0, dragPitch = 0;
+addEventListener('deviceorientation', e => { if (e.alpha !== null) ori = e; });
+const qRaw = new THREE.Quaternion(), qX = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2), qZ = new THREE.Quaternion(), qYaw = new THREE.Quaternion();
+const eul = new THREE.Euler(), Z_AX = new THREE.Vector3(0, 0, 1), Y_AX = new THREE.Vector3(0, 1, 0);
+function updateHead() {
+  if (ori) {
+    const D = Math.PI / 180, so = ((screen.orientation && screen.orientation.angle) || window.orientation || 0) * D;
+    eul.set(ori.beta * D, ori.alpha * D, -ori.gamma * D, 'YXZ');
+    qRaw.setFromEuler(eul).multiply(qX).multiply(qZ.setFromAxisAngle(Z_AX, -so));
+  } else qRaw.setFromEuler(eul.set(dragPitch, dragYaw, 0, 'YXZ'));
+  head.quaternion.copy(qYaw.setFromAxisAngle(Y_AX, yawOff)).multiply(qRaw);
+}
+function recenter() {
+  updateHead(); yawOff -= headYaw(); updateHead(); head.updateMatrixWorld(true);
+  layoutForMode(); toast('正面をリセットしました');
+}
+
+/* =========================================================
+   手の認識(MediaPipe Hands:21点の骨格)
+   失敗したら肌色検出の簡易版に切り替え
+   ========================================================= */
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/';
+const Hand = {
+  status: hasCam ? 'loading' : 'off', raw: null, rawT: 0, seen: false, lost: 0, pinch: false, pinchAmt: 0,
+  world: Array.from({ length: 21 }, () => new THREE.Vector3()),
+  pinchPt: new THREE.Vector3(), tip: new THREE.Vector3(), quat: new THREE.Quaternion(), depth: .45,
+  filters: Array.from({ length: 63 }, () => new OneEuro(1.4, 4)), zF: new OneEuro(.8, 1.5)
+};
+let mpHands = null, mpBusy = false;
+function loadScript(src) { return new Promise((ok, ng) => { const s = document.createElement('script'); s.src = src; s.crossOrigin = 'anonymous'; s.onload = ok; s.onerror = ng; document.head.appendChild(s); }); }
+async function initHands() {
+  if (!hasCam) return;
+  try {
+    await Promise.race([loadScript(MP + 'hands.js'), new Promise((_, ng) => setTimeout(() => ng('timeout'), 15000))]);
+    mpHands = new Hands({ locateFile: f => MP + f });
+    mpHands.setOptions({ maxNumHands: 1, modelComplexity: 0, minDetectionConfidence: .6, minTrackingConfidence: .5, selfieMode: false });
+    mpHands.onResults(onHands);
+    await mpHands.initialize();
+    Hand.status = 'mp'; toast('手を認識できます。つまむと決定');
+  } catch (e) {
+    mpHands = null; Hand.status = 'skin'; toast('簡易モード:手のひらの肌色で認識します(グーで決定)');
+  }
+}
+function onHands(r) {
+  const lm = r.multiHandLandmarks && r.multiHandLandmarks[0], t = performance.now() / 1000;
+  if (!lm) { Hand.raw = null; return; }
+  const out = new Float32Array(63);
+  for (let i = 0; i < 21; i++) {
+    out[i * 3] = Hand.filters[i * 3].f(lm[i].x, t);
+    out[i * 3 + 1] = Hand.filters[i * 3 + 1].f(lm[i].y, t);
+    out[i * 3 + 2] = Hand.filters[i * 3 + 2].f(lm[i].z, t);
+  }
+  Hand.raw = out; Hand.rawT = t;
+}
+function pumpHands() {
+  if (Hand.status === 'mp' && !mpBusy && video.readyState >= 2) {
+    mpBusy = true; mpHands.send({ image: video }).then(() => { mpBusy = false; }, () => { mpBusy = false; });
+  } else if (Hand.status === 'skin') skinDetect();
+}
+// 画像上の21点 → カメラ基準の3D → 世界座標
+function solveHand(dt) {
+  const r = Hand.raw;
+  const fresh = r && performance.now() / 1000 - Hand.rawT < .35;
+  if (!fresh) { if (Hand.seen && (Hand.lost += dt) > .25) { Hand.seen = false; Hand.pinch = false; Hand.filters.forEach(f => f.reset()); Hand.zF.reset(); } return; }
+  Hand.lost = 0; Hand.seen = true;
+  if (Hand.status === 'skin') return;   // skinDetect が直接書き込む
+  const g = camGeom(), ax = g.aspect;
+  const P = i => [(r[i * 3] - .5) * 2 * g.tx, -(r[i * 3 + 1] - .5) * 2 * g.ty];
+  const len = (a, b) => { const p = P(a), q = P(b); return Math.hypot(p[0] - q[0], p[1] - q[1]); };
+  // 手の大きさ(手首→中指付け根 ≒ 9cm、人差し指付け根→小指付け根 ≒ 7cm)から距離を推定
+  const z0 = Math.min(.088 / Math.max(len(0, 9), 1e-3), .07 / Math.max(len(5, 17), 1e-3)) * S.depthK;
+  const Z = Hand.zF.f(Math.max(.15, Math.min(1.2, z0)), performance.now() / 1000);
+  Hand.depth = Z;
+  for (let i = 0; i < 21; i++) {
+    const p = P(i), zi = Z + r[i * 3 + 2] * 2 * g.tx * Z;
+    Hand.world[i].set(CAM_POS.x + p[0] * zi, CAM_POS.y + p[1] * zi, CAM_POS.z - zi);
+    head.localToWorld(Hand.world[i]);
+  }
+  // つまみ判定(画像上の距離を手の大きさで割る。ヒステリシスつき)
+  const d2 = (a, b) => Math.hypot((r[a * 3] - r[b * 3]) * ax, r[a * 3 + 1] - r[b * 3 + 1], (r[a * 3 + 2] - r[b * 3 + 2]) * ax);
+  const ratio = d2(4, 8) / Math.max(d2(0, 9), 1e-4);
+  Hand.pinchAmt = Math.max(0, Math.min(1, (.6 - ratio) / .35));
+  if (!Hand.pinch && ratio < .28) Hand.pinch = true; else if (Hand.pinch && ratio > .42) Hand.pinch = false;
+  Hand.pinchPt.copy(Hand.world[4]).add(Hand.world[8]).multiplyScalar(.5);
+  Hand.tip.copy(Hand.world[8]);
+  // 手の向き(手首・人差し指付け根・小指付け根から)
+  const w = Hand.world, xA = tmpV.copy(w[5]).sub(w[17]).normalize(), mid = tmpV2.copy(w[5]).add(w[17]).multiplyScalar(.5).sub(w[0]).normalize();
+  const zA = new THREE.Vector3().crossVectors(xA, mid).normalize(), yA = new THREE.Vector3().crossVectors(zA, xA);
+  Hand.quat.setFromRotationMatrix(new THREE.Matrix4().makeBasis(xA, yA, zA));
+}
+// ---- 簡易版:肌色の最大領域 ----
+const SKW = 80, SKH = 45, skC = document.createElement('canvas'); skC.width = SKW; skC.height = SKH;
+const skX = skC.getContext('2d', { willReadFrequently: true });
+let skRef = 0, skN = 0, skT = 0;
+function skinDetect() {
+  const now = performance.now(); if (now - skT < 60 || video.readyState < 2) return; skT = now;
+  skX.drawImage(video, 0, 0, SKW, SKH); const d = skX.getImageData(0, 0, SKW, SKH).data, N = SKW * SKH, m = new Uint8Array(N);
+  for (let i = 0; i < N; i++) { const R = d[i * 4], G = d[i * 4 + 1], B = d[i * 4 + 2], cb = 128 - .169 * R - .331 * G + .5 * B, cr = 128 + .5 * R - .419 * G - .081 * B; m[i] = cb > 77 && cb < 127 && cr > 135 && cr < 173 && R > 60 ? 1 : 0; }
+  const seen = new Uint8Array(N); let best = null;
+  for (let s = 0; s < N; s++) {
+    if (!m[s] || seen[s]) continue; const st = [s]; seen[s] = 1; let n = 0, sx = 0, sy = 0, top = SKH, tx = 0;
+    while (st.length) { const p = st.pop(), x = p % SKW, y = (p / SKW) | 0; n++; sx += x; sy += y; if (y < top) { top = y; tx = x; }
+      for (const q of [p - 1, p + 1, p - SKW, p + SKW]) { if (q < 0 || q >= N || seen[q] || !m[q] || (q === p - 1 && x === 0) || (q === p + 1 && x === SKW - 1)) continue; seen[q] = 1; st.push(q); } }
+    if (!best || n > best.n) best = { n, tx, top, cx: sx / n, cy: sy / n };
+  }
+  if (!best || best.n < 40) { Hand.raw = null; return; }
+  skRef = Math.max(best.n, skRef * .995); const fist = best.n < skRef * .62; skN = fist ? Math.min(skN + 1, 4) : Math.max(skN - 1, 0);
+  Hand.pinch = skN >= 3 ? true : skN === 0 ? false : Hand.pinch;
+  const u = (best.tx + best.cx) / 2 / SKW, v = (best.top + 2) / SKH, g = camGeom(), Z = .45;
+  Hand.pinchPt.set(CAM_POS.x + (u - .5) * 2 * g.tx * Z, CAM_POS.y - (v - .5) * 2 * g.ty * Z, CAM_POS.z - Z); head.localToWorld(Hand.pinchPt);
+  Hand.tip.copy(Hand.pinchPt); Hand.raw = true; Hand.rawT = now / 1000; Hand.depth = Z; Hand.quat.identity();
+}
+// ---- 手の見た目(VR空間のときは骨格、パススルー時は指先だけ) ----
+const BONES = [0,1,1,2,2,3,3,4,0,5,5,6,6,7,7,8,5,9,9,10,10,11,11,12,9,13,13,14,14,15,15,16,13,17,17,18,18,19,19,20,0,17];
+const boneGeo = new THREE.BufferGeometry(); boneGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(BONES.length * 3), 3));
+const bones = new THREE.LineSegments(boneGeo, new THREE.LineBasicMaterial({ color: 0xf3efe6, transparent: true, opacity: .75 })); scene.add(bones);
+const joints = new THREE.InstancedMesh(new THREE.SphereGeometry(.0065, 10, 8), new THREE.MeshBasicMaterial({ color: 0xf3efe6 }), 21); scene.add(joints);
+const pinchDot = new THREE.Mesh(new THREE.RingGeometry(.007, .011, 32), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, side: THREE.DoubleSide }));
+pinchDot.renderOrder = 40; scene.add(pinchDot);
+const m4 = new THREE.Matrix4();
+function drawHand() {
+  const show = Hand.seen && Hand.status === 'mp';
+  bones.visible = joints.visible = show && !passthru;
+  pinchDot.visible = Hand.seen;
+  if (bones.visible) {
+    const a = boneGeo.attributes.position;
+    BONES.forEach((j, k) => a.setXYZ(k, Hand.world[j].x, Hand.world[j].y, Hand.world[j].z)); a.needsUpdate = true;
+    boneGeo.computeBoundingSphere();
+    for (let i = 0; i < 21; i++) joints.setMatrixAt(i, m4.makeTranslation(Hand.world[i].x, Hand.world[i].y, Hand.world[i].z));
+    joints.instanceMatrix.needsUpdate = true;
+  }
+  if (pinchDot.visible) {
+    pinchDot.position.copy(Hand.pinchPt); pinchDot.quaternion.copy(head.quaternion);
+    const s = 1.6 - Hand.pinchAmt * .8; pinchDot.scale.setScalar(Hand.pinch ? .7 : s);
+    pinchDot.material.color.setHex(Hand.pinch ? 0xf2a33a : 0xffffff);
+  }
+}
+
+/* =========================================================
+   UIパネル(Canvasで描いて板に貼る)
+   ========================================================= */
+const FONT = 'system-ui,-apple-system,"Hiragino Sans","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif';
+const fnt = (w, s) => `${w} ${s}px ${FONT}`;
+const C = { bg: 'rgba(20,20,22,.9)', card: 'rgba(255,255,255,.055)', cardHi: 'rgba(255,255,255,.12)', line: 'rgba(255,255,255,.08)', fg: '#f3efe6', mut: '#9c978c', ac: '#f2a33a', acInk: '#1a1206' };
+const TINT = { sketch: '#e2775a', grab: '#6aa2d6', pop: '#86b97e', tune: '#c9b597' };
+function rr(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
+const panels = [];
+class Panel {
+  constructor(wM, hM, wPx, hPx, draw) {
+    this.cv = document.createElement('canvas'); this.cv.width = wPx; this.cv.height = hPx; this.c = this.cv.getContext('2d');
+    this.tex = new THREE.CanvasTexture(this.cv); this.tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(wM, hM), new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, alphaTest: .02 }));
+    this.mesh.userData.panel = this; this.mesh.renderOrder = 5; scene.add(this.mesh);
+    this.draw = draw; this.items = []; this.key = ''; this.mesh.visible = false; panels.push(this);
+  }
+  set visible(v) { this.mesh.visible = v; } get visible() { return this.mesh.visible; }
+  // ui.hover / ui.prog を参照して描画。変化がなければ描き直さない
+  refresh(force) {
+    const h = UI.hoverPanel === this ? UI.hover : null;
+    const key = (h ? h.id : '') + '|' + (h ? Math.round(UI.prog * 24) : 0) + '|' + (UI.pressing && h ? 1 : 0) + '|' + S._v + '|' + this.extraKey();
+    if (!force && key === this.key) return; this.key = key;
+    const c = this.c; c.clearRect(0, 0, this.cv.width, this.cv.height); this.items = [];
+    this.draw(c, this, h ? h.id : null); this.tex.needsUpdate = true;
+  }
+  extraKey() { return this.keyFn ? this.keyFn() : ''; }
+  item(id, x, y, w, h, act, opt) { this.items.push(Object.assign({ id, x, y, w, h, act }, opt || {})); }
+  hit(uv) { const x = uv.x * this.cv.width, y = (1 - uv.y) * this.cv.height; return this.items.find(r => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) || null; }
+}
+// ボタン描画の共通部品
+function pill(c, p, hid, id, x, y, w, h, label, act, opt) {
+  opt = opt || {}; const on = hid === id;
+  c.fillStyle = opt.primary ? (on ? '#ffc067' : C.ac) : on ? C.cardHi : C.card; rr(c, x, y, w, h, h / 2); c.fill();
+  if (opt.active && !opt.primary) { c.strokeStyle = C.ac; c.lineWidth = 3; rr(c, x + 1.5, y + 1.5, w - 3, h - 3, h / 2); c.stroke(); }
+  c.fillStyle = opt.primary ? C.acInk : C.fg; c.font = fnt(650, opt.size || h * .36); c.textAlign = 'center'; c.textBaseline = 'middle';
+  let tx = x + w / 2;
+  if (opt.icon) { const iw = h * .42; c.font = fnt(650, opt.size || h * .36); const tw = c.measureText(label).width; tx = x + w / 2 + iw / 2 + 6; icon(c, opt.icon, x + w / 2 - tw / 2 - 6, y + h / 2, iw, opt.primary ? C.acInk : C.fg); }
+  c.fillText(label, tx, y + h / 2 + 1);
+  if (on && UI.prog > 0 && UI.gaze) { c.fillStyle = opt.primary ? C.acInk : C.ac; c.fillRect(x + h / 2, y + h - 5, (w - h) * UI.prog, 3); }
+  p.item(id, x, y, w, h, act, opt);
+}
+// 線画アイコン(絵文字は使わない)
+function icon(c, name, x, y, s, col) {
+  c.save(); c.translate(x, y); c.scale(s / 100, s / 100); c.strokeStyle = col; c.fillStyle = col; c.lineWidth = 7; c.lineCap = 'round'; c.lineJoin = 'round';
+  c.beginPath();
+  switch (name) {
+    case 'sketch': c.moveTo(-40, 25); c.bezierCurveTo(-20, -40, 0, 40, 18, -10); c.bezierCurveTo(28, -35, 40, -20, 42, -30); c.stroke(); c.beginPath(); c.arc(-40, 25, 9, 0, 7); c.fill(); break;
+    case 'grab': c.moveTo(0, -42); c.lineTo(38, -20); c.lineTo(38, 24); c.lineTo(0, 46); c.lineTo(-38, 24); c.lineTo(-38, -20); c.closePath(); c.moveTo(-38, -20); c.lineTo(0, 2); c.lineTo(38, -20); c.moveTo(0, 2); c.lineTo(0, 46); c.stroke(); break;
+    case 'pop': c.arc(-12, 8, 30, 0, 7); c.stroke(); c.beginPath(); c.arc(30, -26, 14, 0, 7); c.stroke(); c.beginPath(); c.arc(-22, -4, 11, Math.PI * 1.05, Math.PI * 1.55); c.stroke(); break;
+    case 'tune': [-26, 0, 26].forEach((yy, i) => { c.moveTo(-42, yy); c.lineTo(42, yy); }); c.stroke(); [[-14, -26], [20, 0], [-28, 26]].forEach(([xx, yy]) => { c.beginPath(); c.arc(xx, yy, 10, 0, 7); c.fillStyle = col; c.fill(); }); break;
+    case 'home': c.moveTo(-40, -2); c.lineTo(0, -40); c.lineTo(40, -2); c.moveTo(-28, -12); c.lineTo(-28, 38); c.lineTo(28, 38); c.lineTo(28, -12); c.stroke(); break;
+    case 'center': c.arc(0, 0, 30, 0, 7); c.moveTo(0, -46); c.lineTo(0, -16); c.moveTo(0, 16); c.lineTo(0, 46); c.moveTo(-46, 0); c.lineTo(-16, 0); c.moveTo(16, 0); c.lineTo(46, 0); c.stroke(); break;
+    case 'eye': c.moveTo(-46, 0); c.quadraticCurveTo(0, -46, 46, 0); c.quadraticCurveTo(0, 46, -46, 0); c.stroke(); c.beginPath(); c.arc(0, 0, 13, 0, 7); c.fill(); break;
+    case 'undo': c.arc(4, 6, 32, Math.PI * 1.15, Math.PI * .75, false); c.stroke(); c.beginPath(); c.moveTo(-34, -30); c.lineTo(-30, -2); c.lineTo(-4, -10); c.stroke(); break;
+    case 'trash': c.moveTo(-34, -24); c.lineTo(34, -24); c.moveTo(-12, -24); c.lineTo(-10, -36); c.lineTo(10, -36); c.lineTo(12, -24); c.moveTo(-26, -24); c.lineTo(-20, 40); c.lineTo(20, 40); c.lineTo(26, -24); c.stroke(); break;
+    case 'redo': c.arc(0, 0, 32, -Math.PI * .4, Math.PI * 1.4); c.stroke(); c.beginPath(); c.moveTo(4, -48); c.lineTo(14, -30); c.lineTo(-4, -18); c.stroke(); break;
+    case 'play': c.moveTo(-18, -30); c.lineTo(30, 0); c.lineTo(-18, 30); c.closePath(); c.fill(); break;
+  }
+  c.restore();
+}
+
+/* ---------- ホーム ---------- */
+const APPS = [
+  { id: 'sketch', name: '空間スケッチ', desc: 'つまんだまま動かすと、\n空中に線が残る' },
+  { id: 'grab', name: 'つかむ', desc: '浮かんだ物をつまんで\n動かす・投げる' },
+  { id: 'pop', name: 'バブル', desc: '指先で泡を割る\n45秒チャレンジ' },
+  { id: 'tune', name: '調整', desc: '瞳孔間距離・画面幅・\nレンズの歪み' }
+];
+let batt = null; if (navigator.getBattery) navigator.getBattery().then(b => { batt = b; }).catch(() => {});
+const home = new Panel(1.28, .72, 1600, 900, (c, p, hid) => {
+  c.fillStyle = C.bg; rr(c, 0, 0, 1600, 900, 44); c.fill();
+  c.textBaseline = 'alphabetic'; c.textAlign = 'left';
+  c.fillStyle = C.fg; c.font = fnt(800, 40); c.letterSpacing = '12px'; c.fillText('HAKO', 64, 92); c.letterSpacing = '0px';
+  // 状態表示
+  const now = new Date(), clock = now.getHours() + ':' + String(now.getMinutes()).padStart(2, '0');
+  const chips = [[Hand.status === 'mp' ? (Hand.seen ? '手を認識中' : '手を待機中') : Hand.status === 'skin' ? '簡易認識' : Hand.status === 'loading' ? '手の認識を準備中' : 'カメラなし', Hand.seen]];
+  if (batt) chips.push([Math.round(batt.level * 100) + '%', false]);
+  chips.push([clock, false]);
+  let cx = 1536; c.font = fnt(600, 24); c.textAlign = 'right';
+  chips.reverse().forEach(([t, live]) => { const w = c.measureText(t).width + (live ? 52 : 36); cx -= w; c.fillStyle = C.card; rr(c, cx, 56, w, 48, 24); c.fill();
+    if (live) { c.fillStyle = '#86d17e'; c.beginPath(); c.arc(cx + 24, 80, 6, 0, 7); c.fill(); }
+    c.fillStyle = C.fg; c.textAlign = 'right'; c.fillText(t, cx + w - 18, 89); cx -= 12; });
+  c.textAlign = 'left'; c.fillStyle = C.mut; c.font = fnt(500, 26); c.fillText('遊ぶものを選んでください', 64, 172);
+  // タイル
+  APPS.forEach((a, i) => {
+    const x = 64 + i * 374, y = 210, w = 350, h = 500, on = hid === a.id;
+    c.fillStyle = on ? C.cardHi : C.card; rr(c, x, y, w, h, 32); c.fill();
+    const g = c.createLinearGradient(x, y, x, y + 280); g.addColorStop(0, TINT[a.id]); g.addColorStop(1, TINT[a.id] + '55');
+    c.save(); rr(c, x + 14, y + 14, w - 28, 270, 22); c.clip(); c.fillStyle = g; c.fillRect(x, y, w, 300);
+    c.globalAlpha = .14; c.fillStyle = '#000'; for (let k = 0; k < 6; k++) { c.beginPath(); c.arc(x + w - 40 - k * 9, y + 60 + k * 30, 120 - k * 12, 0, 7); c.fill(); } c.globalAlpha = 1; c.restore();
+    icon(c, a.id, x + w / 2, y + 150, on ? 150 : 132, 'rgba(20,16,10,.85)');
+    c.fillStyle = C.fg; c.font = fnt(750, 36); c.fillText(a.name, x + 30, y + 350);
+    c.fillStyle = C.mut; c.font = fnt(500, 23); a.desc.split('\n').forEach((l, k) => c.fillText(l, x + 30, y + 396 + k * 34));
+    if (on) { c.strokeStyle = C.ac; c.lineWidth = 4; rr(c, x + 2, y + 2, w - 4, h - 4, 30); c.stroke(); if (UI.gaze && UI.prog > 0) { c.fillStyle = C.ac; c.fillRect(x + 30, y + h - 24, (w - 60) * UI.prog, 5); } }
+    p.item(a.id, x, y, w, h, () => enterMode(a.id));
+  });
+  c.fillStyle = C.mut; c.font = fnt(500, 22); c.textAlign = 'left';
+  c.fillText(Hand.status === 'mp' ? '親指と人差し指をつまむと決定' : Hand.status === 'skin' ? '手をグーにすると決定' : '見つめて待つか、画面をタップすると決定', 64, 806);
+  pill(c, p, hid, 'pt', 976, 770, 270, 68, passthru ? 'パススルー' : 'VR空間', () => togglePT(), { icon: 'eye', active: passthru });
+  pill(c, p, hid, 'rc', 1266, 770, 270, 68, '正面に戻す', () => recenter(), { icon: 'center' });
+});
+home.keyFn = () => Hand.status + Hand.seen + passthru + new Date().getMinutes() + (batt ? Math.round(batt.level * 100) : '');
+
+/* ---------- ドック(どのモードでも足元に。見下ろすと届く) ---------- */
+const dock = new Panel(.46, .1, 920, 200, (c, p, hid) => {
+  c.fillStyle = C.bg; rr(c, 0, 0, 920, 200, 100); c.fill();
+  pill(c, p, hid, 'home', 24, 24, 280, 152, 'ホーム', () => enterMode('home'), { icon: 'home', size: 44 });
+  pill(c, p, hid, 'rc', 320, 24, 280, 152, '正面', () => recenter(), { icon: 'center', size: 44 });
+  pill(c, p, hid, 'pt', 616, 24, 280, 152, passthru ? '現実' : 'VR', () => togglePT(), { icon: 'eye', size: 44, active: passthru });
+});
+dock.keyFn = () => passthru;
+let dockYaw = 0;
+function updateDock() {
+  if (!dock.visible) return;
+  const y = headYaw(); let d = y - dockYaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+  if (Math.abs(d) > .5) dockYaw += d * .08;   // 視線が大きく離れたらゆっくり追従
+  const e = eyeCenter(tmpV2), dist = .62;
+  dock.mesh.position.set(e.x - Math.sin(dockYaw) * dist * .82, e.y - dist * .55, e.z - Math.cos(dockYaw) * dist * .82);
+  dock.mesh.lookAt(e);
+}
+
+/* ---------- トースト(上に短く表示) ---------- */
+const toastP = new Panel(.5, .07, 1000, 140, (c) => {
+  c.fillStyle = 'rgba(20,20,22,.92)'; rr(c, 0, 0, 1000, 140, 70); c.fill();
+  c.fillStyle = C.fg; c.font = fnt(600, 40); c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(toastP.text || '', 500, 72);
+});
+toastP.keyFn = () => toastP.text; toastP.mesh.renderOrder = 50; toastP.mesh.material.depthTest = false;
+let toastT = 0;
+function toast(t) { toastP.text = t; toastT = 2.6; toastP.refresh(true); }
+function updateToast(dt) {
+  toastT -= dt; toastP.visible = toastT > 0;
+  if (toastP.visible) { const e = eyeCenter(tmpV2); tmpV.set(0, .2, -.9).applyQuaternion(head.quaternion); toastP.mesh.position.copy(e).add(tmpV); toastP.mesh.quaternion.copy(head.quaternion); toastP.mesh.material.opacity = Math.min(1, toastT * 3); }
+}
+
+/* =========================================================
+   入力:手のレイ / マウス / 視線 + つまみ・タップ・見つめ
+   ========================================================= */
+const UI = { hover: null, hoverPanel: null, prog: 0, gaze: false, pressing: false, uiCapture: false, repT: 0 };
+const ray = new THREE.Raycaster(), rayO = new THREE.Vector3(), rayD = new THREE.Vector3(), hitPt = new THREE.Vector3();
+let mouse = null, mouseDown = false, mouseT = 0, tapDown = false, lastHandT = -9;
+const reticle = new THREE.Mesh(new THREE.RingGeometry(.006, .009, 32), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, opacity: .9 }));
+reticle.renderOrder = 45; scene.add(reticle);
+const progRing = new THREE.Mesh(new THREE.RingGeometry(.012, .016, 48, 1), new THREE.MeshBasicMaterial({ color: 0xf2a33a, depthTest: false, side: THREE.DoubleSide }));
+progRing.renderOrder = 46; scene.add(progRing);
+canvas.addEventListener('pointerdown', e => {
+  if (!VR_MODE) { if (e.button === 0) mouseDown = true; setMouse(e); }
+  else tapDown = true;
+  canvas.setPointerCapture(e.pointerId); lastPX = e.clientX; lastPY = e.clientY; dragged = 0;
+});
+let lastPX = 0, lastPY = 0, dragged = 0;
+canvas.addEventListener('pointermove', e => {
+  if (!VR_MODE) {
+    if (e.pointerType === 'mouse') setMouse(e);
+    const look = (e.buttons & 2) || (e.buttons && e.pointerType !== 'mouse');
+    if (look) { dragged += Math.abs(e.clientX - lastPX) + Math.abs(e.clientY - lastPY); if (e.pointerType !== 'mouse' && dragged > 14) mouseDown = false;
+      if (e.pointerType === 'mouse' || dragged > 14) { dragYaw += (e.clientX - lastPX) * .005; dragPitch = Math.max(-1.4, Math.min(1.4, dragPitch + (e.clientY - lastPY) * .005)); } }
+  }
+  lastPX = e.clientX; lastPY = e.clientY;
+});
+addEventListener('pointerup', () => { mouseDown = false; tapDown = false; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+function setMouse(e) { mouse = [e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1]; mouseT = performance.now(); }
+
+function computeRay(t) {
+  const e = eyeCenter(rayO);
+  if (Hand.seen) { lastHandT = t; rayD.copy(Hand.pinchPt).sub(e).normalize(); UI.gaze = false; return 'hand'; }
+  if (!VR_MODE && mouse && t - mouseT < 4000) { ray.setFromCamera({ x: mouse[0], y: mouse[1] }, mono); rayO.copy(ray.ray.origin); rayD.copy(ray.ray.direction); UI.gaze = false; return 'mouse'; }
+  rayD.set(0, 0, -1).applyQuaternion(head.quaternion); UI.gaze = t - lastHandT > 700; return 'gaze';
+}
+function pressingNow(src) { return src === 'hand' ? Hand.pinch : src === 'mouse' ? mouseDown : tapDown; }
+function updateInput(dt, t) {
+  const src = computeRay(t);
+  ray.set(rayO, rayD); ray.far = 8;
+  const hits = ray.intersectObjects(panels.filter(p => p.visible && p !== toastP).map(p => p.mesh), false);
+  let hov = null, hp = null;
+  if (hits[0]) { hp = hits[0].object.userData.panel; hov = hp.hit(hits[0].uv); hitPt.copy(hits[0].point); }
+  const pressing = pressingNow(src), edge = pressing && !UI.pressing;
+  if (hov && (!UI.hover || hov.id !== UI.hover.id || hp !== UI.hoverPanel)) { UI.prog = 0; Sound.hover(); }
+  if (!hov) UI.prog = 0;
+  UI.hover = hov; UI.hoverPanel = hp;
+  if (edge) UI.uiCapture = !!hov;
+  if (hov) {
+    if (edge) { fire(hov); UI.repT = .45; }
+    else if (pressing && hov.repeat && UI.uiCapture) { UI.repT -= dt; if (UI.repT <= 0) { hov.act(); UI.repT = .12; } }
+    else if (UI.gaze && !pressing) { UI.prog += dt / S.dwell; if (UI.prog >= 1) { fire(hov); UI.prog = hov.repeat ? .7 : -0.8; } }
+  }
+  if (UI.prog < 0) UI.prog = Math.min(0, UI.prog + dt);
+  UI.pressing = pressing;
+  // カーソル
+  const showRet = src !== 'hand' || !!hov;
+  reticle.visible = showRet;
+  if (showRet) { reticle.position.copy(hov ? hitPt : tmpV.copy(rayO).addScaledVector(rayD, 1.2)); reticle.quaternion.copy(head.quaternion); reticle.scale.setScalar(pressing ? .7 : 1); }
+  progRing.visible = showRet && UI.gaze && UI.prog > 0;
+  if (progRing.visible) { progRing.position.copy(reticle.position); progRing.quaternion.copy(head.quaternion); progRing.geometry.setDrawRange(0, Math.round(UI.prog * 48) * 6); }
+  return { src, pressing, edge, free: !UI.uiCapture && !hov };
+}
+function fire(item) { Sound.click(); item.act(); }
+
+/* =========================================================
+   モード
+   ========================================================= */
+let mode = 'home';
+function togglePT() {
+  if (!hasCam) { toast('カメラが使えないため、VR空間のみです'); return; }
+  passthru = !passthru; updatePassthrough(); S._v = (S._v || 0) + 1;
+}
+function enterMode(m) {
+  mode = m;
+  home.visible = m === 'home'; dock.visible = m !== 'home';
+  sketchUI.visible = m === 'sketch'; grabUI.visible = m === 'grab'; popUI.visible = m === 'pop'; tuneUI.visible = m === 'tune';
+  sketchGroup.visible = m === 'sketch'; toyGroup.visible = m === 'grab'; popGroup.visible = m === 'pop'; calib.visible = m === 'tune';
+  if (m === 'grab') resetToys();
+  if (m === 'pop') Pop.state = 'ready';
+  dockYaw = headYaw(); layoutForMode();
+}
+function layoutForMode() {
+  dockYaw = headYaw();
+  placeFront(home.mesh, 1.15, 0, -.05);
+  placeFront(sketchUI.mesh, .62, -.62, -.12);
+  placeFront(grabUI.mesh, .7, -.6, -.1);
+  placeFront(popUI.mesh, .95, 0, .22);
+  placeFront(tuneUI.mesh, 1.0, 0, -.04);
+  placeFront(calib, 2.4, 0, 0);
+  Pop.forward = headYaw();
+}
+
+/* ---------- 空間スケッチ ---------- */
+const PAL = [0xf3efe6, 0xe2775a, 0xf2a33a, 0x86b97e, 0x6aa2d6, 0x9b86d1];
+const SIZES = [.0035, .007, .013];
+const MAXDOT = 40000;
+const sketchGroup = new THREE.Group(); scene.add(sketchGroup); sketchGroup.visible = false;
+const dots = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1), new THREE.MeshStandardMaterial({ roughness: .45, metalness: .05 }), MAXDOT);
+dots.setColorAt(0, new THREE.Color(1, 1, 1)); dots.count = 0; dots.instanceMatrix.setUsage(THREE.DynamicDrawUsage); dots.frustumCulled = false; sketchGroup.add(dots);
+const Sk = { col: 2, size: 1, strokes: [], last: null, drawing: false };
+const brush = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), new THREE.MeshBasicMaterial({ color: PAL[2], transparent: true, opacity: .55 })); sketchGroup.add(brush);
+const colTmp = new THREE.Color();
+function addDot(p) {
+  if (dots.count >= MAXDOT) return;
+  const r = SIZES[Sk.size];
+  if (Sk.last) {   // 間を埋める(速く動かしても途切れない)
+    const d = Sk.last.distanceTo(p), step = r * .55;
+    if (d < step) return;
+    const n = Math.min(40, Math.floor(d / step));
+    for (let i = 1; i <= n && dots.count < MAXDOT; i++) putDot(tmpV.copy(Sk.last).lerp(p, i / n), r);
+  } else putDot(p, r);
+  Sk.last = (Sk.last || new THREE.Vector3()).copy(p);
+}
+function putDot(p, r) {
+  m4.makeScale(r, r, r).setPosition(p); dots.setMatrixAt(dots.count, m4); dots.setColorAt(dots.count, colTmp.setHex(PAL[Sk.col])); dots.count++;
+  dots.instanceMatrix.needsUpdate = true; if (dots.instanceColor) dots.instanceColor.needsUpdate = true;
+}
+const sketchUI = new Panel(.3, .4, 600, 800, (c, p, hid) => {
+  c.fillStyle = C.bg; rr(c, 0, 0, 600, 800, 40); c.fill();
+  c.fillStyle = C.fg; c.font = fnt(750, 38); c.textAlign = 'left'; c.textBaseline = 'alphabetic'; c.fillText('空間スケッチ', 40, 76);
+  c.fillStyle = C.mut; c.font = fnt(500, 22); c.fillText('色', 40, 140);
+  PAL.forEach((col, i) => {
+    const x = 40 + (i % 3) * 176, y = 160 + ((i / 3) | 0) * 104, on = hid === 'c' + i, sel = Sk.col === i;
+    c.fillStyle = on ? C.cardHi : C.card; rr(c, x, y, 160, 88, 22); c.fill();
+    c.fillStyle = '#' + col.toString(16).padStart(6, '0'); c.beginPath(); c.arc(x + 80, y + 44, sel ? 28 : 22, 0, 7); c.fill();
+    if (sel) { c.strokeStyle = C.fg; c.lineWidth = 4; c.beginPath(); c.arc(x + 80, y + 44, 36, 0, 7); c.stroke(); }
+    p.item('c' + i, x, y, 160, 88, () => { Sk.col = i; brush.material.color.setHex(PAL[i]); });
+  });
+  c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+  c.fillStyle = C.mut; c.font = fnt(500, 22); c.fillText('太さ', 40, 412);
+  ['細', '中', '太'].forEach((t, i) => pill(c, p, hid, 's' + i, 40 + i * 176, 432, 160, 80, t, () => { Sk.size = i; }, { active: Sk.size === i }));
+  pill(c, p, hid, 'undo', 40, 560, 248, 84, '戻す', () => { const s = Sk.strokes.pop(); if (s !== undefined) { dots.count = s; dots.instanceMatrix.needsUpdate = true; } }, { icon: 'undo' });
+  pill(c, p, hid, 'clr', 312, 560, 248, 84, '全消去', () => { dots.count = 0; Sk.strokes = []; dots.instanceMatrix.needsUpdate = true; }, { icon: 'trash' });
+  c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+  c.fillStyle = C.mut; c.font = fnt(500, 21); c.fillText(dots.count ? Math.round(dots.count / MAXDOT * 100) + '% 使用中' : 'つまんだまま手を動かして描く', 40, 712);
+});
+sketchUI.keyFn = () => Sk.col + '' + Sk.size + Math.round(dots.count / MAXDOT * 100) + (dots.count ? 1 : 0);
+function sketchTick(inp) {
+  const usingHand = Hand.seen;
+  const p = usingHand ? Hand.pinchPt : tmpV2.copy(rayO).addScaledVector(rayD, .6);
+  brush.visible = usingHand || inp.src === 'mouse';
+  brush.position.copy(p); brush.scale.setScalar(SIZES[Sk.size] * (inp.pressing ? 1 : 1.4));
+  if (inp.pressing && inp.free && !UI.uiCapture) {
+    if (!Sk.drawing) { Sk.drawing = true; Sk.strokes.push(dots.count); Sk.last = null; }
+    addDot(p.clone());
+  } else if (Sk.drawing) { Sk.drawing = false; Sk.last = null; }
+}
+
+/* ---------- つかむ ---------- */
+const toyGroup = new THREE.Group(); scene.add(toyGroup); toyGroup.visible = false;
+const TOYS = [
+  [new THREE.BoxGeometry(.07, .07, .07), 0xe2775a], [new THREE.IcosahedronGeometry(.045, 0), 0xf2a33a], [new THREE.TorusGeometry(.035, .014, 16, 40), 0x86b97e],
+  [new THREE.ConeGeometry(.04, .08, 24), 0x6aa2d6], [new THREE.SphereGeometry(.04, 32, 20), 0xf3efe6], [new THREE.OctahedronGeometry(.045), 0x9b86d1],
+  [new THREE.TorusKnotGeometry(.026, .009, 80, 12), 0xc9b597]
+];
+const toys = TOYS.map(([g, col]) => { const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: col, roughness: .35, metalness: .1, emissive: col, emissiveIntensity: 0 })); m.userData.v = new THREE.Vector3(); m.userData.w = new THREE.Vector3(); toyGroup.add(m); return m; });
+const Grab = { obj: null, off: new THREE.Vector3(), qOff: new THREE.Quaternion(), dist: 0, ray: false, hist: [], gravity: false };
+function resetToys() {
+  const y = headYaw(), e = eyeCenter(new THREE.Vector3());
+  toys.forEach((m, i) => {
+    const a = y + (i - 3) * .2, d = .5 + (i % 2) * .08;
+    m.position.set(e.x - Math.sin(a) * d, e.y - .12 + (i % 3) * .05, e.z - Math.cos(a) * d);
+    m.userData.v.set(0, 0, 0); m.userData.w.set(Math.random() - .5, Math.random() - .5, 0).multiplyScalar(.6); m.rotation.set(Math.random(), Math.random(), 0);
+  });
+  Grab.obj = null;
+}
+const grabUI = new Panel(.28, .2, 560, 400, (c, p, hid) => {
+  c.fillStyle = C.bg; rr(c, 0, 0, 560, 400, 40); c.fill();
+  c.fillStyle = C.fg; c.font = fnt(750, 38); c.textAlign = 'left'; c.textBaseline = 'alphabetic'; c.fillText('つかむ', 40, 76);
+  c.fillStyle = C.mut; c.font = fnt(500, 21); c.fillText('近くはつまんで、遠くは指して', 40, 120); c.fillText('つまむと引き寄せられます', 40, 152);
+  pill(c, p, hid, 'g', 40, 200, 230, 80, Grab.gravity ? '重力あり' : '無重力', () => { Grab.gravity = !Grab.gravity; }, { active: Grab.gravity });
+  pill(c, p, hid, 'r', 290, 200, 230, 80, '並べ直す', () => resetToys(), { icon: 'redo' });
+  c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+  c.fillStyle = C.mut; c.font = fnt(500, 20); c.fillText(Grab.gravity ? (passthru ? '床は目の高さの1.4m下にあります' : '床で跳ね返ります') : '離すと勢いのまま漂います', 40, 340);
+});
+grabUI.keyFn = () => Grab.gravity + '' + passthru;
+function nearestToy(p, maxD) { let best = null, bd = maxD; toys.forEach(m => { const d = m.position.distanceTo(p); if (d < bd) { bd = d; best = m; } }); return best; }
+function grabTick(inp, dt) {
+  const hand = Hand.seen && Hand.status === 'mp';
+  const p = Hand.seen ? Hand.pinchPt : null;
+  // ハイライト
+  let cand = null;
+  if (!Grab.obj) { cand = p ? nearestToy(p, .09) : null; if (!cand) { ray.set(rayO, rayD); const h = ray.intersectObjects(toys, false)[0]; if (h) cand = h.object; } }
+  toys.forEach(m => { m.material.emissiveIntensity += (((m === cand || m === Grab.obj) ? .35 : 0) - m.material.emissiveIntensity) * .3; });
+  if (inp.edge && inp.free && cand) {
+    Grab.obj = cand; Grab.hist = [];
+    if (p && cand.position.distanceTo(p) < .09) { Grab.ray = false; Grab.off.copy(cand.position).sub(p); Grab.qOff.copy(Hand.quat).invert().multiply(cand.quaternion); Grab.offLocal = Grab.off.clone().applyQuaternion(tmpQ.copy(Hand.quat).invert()); }
+    else { Grab.ray = true; Grab.dist = cand.position.distanceTo(rayO); }
+    Sound.click();
+  }
+  if (Grab.obj && !inp.pressing) {   // 離す:直近の速度で投げる
+    const h = Grab.hist; if (h.length > 2) { const a = h[0], b = h[h.length - 1]; Grab.obj.userData.v.copy(b.p).sub(a.p).divideScalar(Math.max(.016, b.t - a.t)).clampLength(0, 4); }
+    Grab.obj = null;
+  }
+  if (Grab.obj) {
+    const o = Grab.obj, t = performance.now() / 1000;
+    if (Grab.ray) { Grab.dist = Math.max(.3, Grab.dist - dt * .5); o.position.copy(rayO).addScaledVector(rayD, Grab.dist); if (p && o.position.distanceTo(p) < .08) { Grab.ray = false; Grab.off.copy(o.position).sub(p); Grab.offLocal = Grab.off.clone().applyQuaternion(tmpQ.copy(Hand.quat).invert()); Grab.qOff.copy(Hand.quat).invert().multiply(o.quaternion); } }
+    else if (p) {
+      if (hand) { o.position.copy(p).add(tmpV.copy(Grab.offLocal).applyQuaternion(Hand.quat)); o.quaternion.copy(Hand.quat).multiply(Grab.qOff); }
+      else o.position.copy(p).add(Grab.off);
+    }
+    o.userData.v.set(0, 0, 0); Grab.hist.push({ p: o.position.clone(), t }); if (Grab.hist.length > 6) Grab.hist.shift();
+  }
+  const floorY = 0;
+  toys.forEach(m => {
+    if (m === Grab.obj) return;
+    const v = m.userData.v;
+    if (Grab.gravity) v.y -= 9.8 * dt * .6;
+    v.multiplyScalar(Math.pow(Grab.gravity ? .7 : .45, dt));
+    m.position.addScaledVector(v, dt);
+    if (Grab.gravity && m.position.y < floorY + .04) { m.position.y = floorY + .04; v.y = Math.abs(v.y) * .45; v.x *= .8; v.z *= .8; }
+    m.rotation.x += m.userData.w.x * dt; m.rotation.y += m.userData.w.y * dt;
+    if (m.position.distanceTo(head.position) > 6) { m.position.copy(eyeCenter(tmpV)).addScaledVector(rayD, .5); v.set(0, 0, 0); }
+  });
+}
+
+/* ---------- バブル ---------- */
+const popGroup = new THREE.Group(); scene.add(popGroup); popGroup.visible = false;
+const bubbleMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, uniforms: { t: { value: 0 } },
+  vertexShader: 'varying vec3 n;varying vec3 v;void main(){vec4 w=modelViewMatrix*vec4(position,1.);n=normalize(normalMatrix*normal);v=normalize(-w.xyz);gl_Position=projectionMatrix*w;}',
+  fragmentShader: 'uniform float t;varying vec3 n;varying vec3 v;void main(){float f=1.-abs(dot(n,v));float r=pow(f,2.2);' +
+    'vec3 iri=.5+.5*cos(6.2831*(vec3(0.,.33,.67)+f*1.6+t*.15));vec3 c=mix(vec3(1.),iri,.65)*r*1.3;' +
+    'float hl=pow(max(0.,dot(reflect(-v,n),normalize(vec3(-.4,.7,.6)))),40.);gl_FragColor=vec4(c+hl,r*.9+hl+.04);}'
+});
+const bubbleGeo = new THREE.SphereGeometry(1, 32, 20);
+const Pop = { state: 'ready', time: 0, score: 0, combo: 0, comboT: 0, spawnT: 0, list: [], forward: 0, best: 0 };
+try { Pop.best = +localStorage.getItem('hako.popBest') || 0; } catch (e) {}
+const sparks = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0xf3efe6, size: .006, transparent: true, depthWrite: false }));
+const SPN = 360, spP = new Float32Array(SPN * 3), spV = new Float32Array(SPN * 3), spL = new Float32Array(SPN); let spI = 0;
+sparks.geometry.setAttribute('position', new THREE.BufferAttribute(spP, 3)); sparks.frustumCulled = false; popGroup.add(sparks);
+function burst(p, r) { for (let k = 0; k < 24; k++) { const i = spI++ % SPN; tmpV.randomDirection ? tmpV.randomDirection() : tmpV.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).normalize(); spP.set([p.x + tmpV.x * r, p.y + tmpV.y * r, p.z + tmpV.z * r], i * 3); spV.set([tmpV.x * .6, tmpV.y * .6, tmpV.z * .6], i * 3); spL[i] = .5; } }
+function spawnBubble() {
+  const e = eyeCenter(new THREE.Vector3()), a = Pop.forward + (Math.random() - .5) * 1.1, pt = (Math.random() - .45) * .55, d = .38 + Math.random() * .3;
+  const m = new THREE.Mesh(bubbleGeo, bubbleMat), r = .03 + Math.random() * .02;
+  m.position.set(e.x - Math.sin(a) * Math.cos(pt) * d, e.y + Math.sin(pt) * d - .05, e.z - Math.cos(a) * Math.cos(pt) * d);
+  m.scale.setScalar(.001); m.userData = { r, age: 0, life: 5 + Math.random() * 2, drift: new THREE.Vector3((Math.random() - .5) * .03, .015 + Math.random() * .02, (Math.random() - .5) * .03) };
+  popGroup.add(m); Pop.list.push(m);
+}
+function popAt(i) {
+  const m = Pop.list[i]; burst(m.position, m.userData.r); popGroup.remove(m); Pop.list.splice(i, 1);
+  Pop.combo = Pop.comboT > 0 ? Pop.combo + 1 : 1; Pop.comboT = 1.2; Pop.score += Math.min(Pop.combo, 5); Sound.pop(Math.min(Pop.combo, 5) / 5);
+}
+const popUI = new Panel(.56, .3, 1120, 600, (c, p, hid) => {
+  const play = Pop.state === 'play';
+  c.fillStyle = play ? 'rgba(20,20,22,.6)' : C.bg; rr(c, 0, 0, 1120, play ? 170 : 600, 40); c.fill();
+  c.textBaseline = 'alphabetic'; c.textAlign = 'left';
+  if (play) {
+    c.fillStyle = C.mut; c.font = fnt(600, 26); c.fillText('スコア', 60, 62); c.fillText('残り', 760, 62);
+    c.fillStyle = C.fg; c.font = fnt(800, 72); c.fillText(Pop.score, 60, 138); c.fillText(Math.ceil(Pop.time) + '秒', 760, 138);
+    if (Pop.combo > 1 && Pop.comboT > 0) { c.fillStyle = C.ac; c.font = fnt(800, 44); c.fillText('×' + Math.min(Pop.combo, 5), 380, 130); }
+    return;
+  }
+  c.fillStyle = C.fg; c.font = fnt(800, 54); c.fillText(Pop.state === 'over' ? 'おしまい' : 'バブル', 64, 104);
+  c.fillStyle = C.mut; c.font = fnt(500, 26);
+  if (Pop.state === 'over') {
+    c.fillText('スコア', 64, 186); c.fillStyle = C.fg; c.font = fnt(800, 110); c.fillText(Pop.score, 64, 300);
+    c.fillStyle = Pop.score >= Pop.best && Pop.score > 0 ? C.ac : C.mut; c.font = fnt(600, 28); c.fillText(Pop.score >= Pop.best && Pop.score > 0 ? '自己ベスト更新' : 'ベスト ' + Pop.best, 64, 356);
+  } else {
+    ['まわりに泡が浮かびます。指先で触れて割ってください。', '続けて割るとコンボで得点が増えます(最大×5)。', 'ベスト ' + Pop.best].forEach((t, i) => c.fillText(t, 64, 178 + i * 46));
+  }
+  pill(c, p, hid, 'start', 64, 440, 330, 96, Pop.state === 'over' ? 'もう一度' : 'スタート', () => startPop(), { primary: true, icon: 'play', size: 34 });
+  pill(c, p, hid, 'home', 414, 440, 250, 96, 'ホーム', () => enterMode('home'), { icon: 'home', size: 34 });
+});
+popUI.keyFn = () => Pop.state + Pop.score + Math.ceil(Pop.time) + (Pop.comboT > 0 ? Pop.combo : 0);
+function startPop() {
+  Pop.list.forEach(m => popGroup.remove(m)); Pop.list = []; Object.assign(Pop, { state: 'play', time: 45, score: 0, combo: 0, comboT: 0, spawnT: 0 });
+  Pop.forward = headYaw(); placeFront(popUI.mesh, 1.0, 0, .3);
+}
+function popTick(inp, dt) {
+  bubbleMat.uniforms.t.value += dt;
+  for (let i = 0; i < SPN; i++) if (spL[i] > 0) { spL[i] -= dt; for (let k = 0; k < 3; k++) { spP[i * 3 + k] += spV[i * 3 + k] * dt; spV[i * 3 + k] *= .92; } if (spL[i] <= 0) spP[i * 3 + 1] = -99; }
+  sparks.geometry.attributes.position.needsUpdate = true;
+  if (Pop.state !== 'play') return;
+  Pop.time -= dt; Pop.comboT -= dt; Pop.spawnT -= dt;
+  if (Pop.spawnT <= 0 && Pop.list.length < 9) { spawnBubble(); Pop.spawnT = Math.max(.35, .9 - (45 - Pop.time) * .012); }
+  const e = eyeCenter(tmpV2);
+  for (let i = Pop.list.length - 1; i >= 0; i--) {
+    const m = Pop.list[i], u = m.userData; u.age += dt;
+    const s = u.r * Math.min(1, u.age * 4) * (u.age > u.life - .4 ? Math.max(.01, (u.life - u.age) / .4) : 1); m.scale.setScalar(s);
+    m.position.addScaledVector(u.drift, dt);
+    if (u.age > u.life) { popGroup.remove(m); Pop.list.splice(i, 1); continue; }
+    let hit = false;
+    if (Hand.seen) {
+      const tip = Hand.status === 'mp' ? Hand.tip : Hand.pinchPt;
+      if (tip.distanceTo(m.position) < u.r + .025) hit = true;       // 3Dで触れた
+      else {                                                         // 見かけ上重なっていて、奥行きが近い
+        const dirB = tmpV.copy(m.position).sub(e), dB = dirB.length();
+        const tv = new THREE.Vector3().copy(tip).sub(e), dT = tv.length();
+        if (dirB.normalize().angleTo(tv.normalize()) < Math.atan(u.r / dB) * 1.15 && Math.abs(dT - dB) < .12) hit = true;
+      }
+    } else if (inp.edge && inp.free) {
+      ray.set(rayO, rayD); if (ray.ray.distanceToPoint(m.position) < u.r * 1.3) hit = true;
+    }
+    if (hit) popAt(i);
+  }
+  if (Pop.time <= 0) {
+    Pop.state = 'over'; Pop.list.forEach(m => popGroup.remove(m)); Pop.list = []; Sound.done();
+    if (Pop.score > Pop.best) { Pop.best = Pop.score; try { localStorage.setItem('hako.popBest', Pop.best); } catch (e) {} }
+    placeFront(popUI.mesh, .95, 0, .1);
+  }
+}
+
+/* ---------- 調整 ---------- */
+const TABS = [['lens', 'レンズと画面'], ['hand', '手とカメラ'], ['view', '表示']];
+const ROWS = {
+  lens: [['ipd', '瞳孔間距離', 56, 72, .5, v => v.toFixed(1) + ' mm', 'キャリアのつまみと同じ値に'],
+         ['screenW', '画面の横幅(表示部分)', 100, 175, 1, v => v.toFixed(0) + ' mm', '定規で測るとくっきりします'],
+         ['lensY', 'レンズの高さ', -12, 12, .5, v => (v > 0 ? '+' : '') + v.toFixed(1) + ' mm', '画面中心とレンズ中心の上下ずれ'],
+         ['dist', '歪み補正', 0, 1.6, .05, v => Math.round(v * 100) + '%', '奥のグリッドがまっすぐ見えるように'],
+         ['ca', '色ずれ補正', 0, .03, .002, v => (v * 1000).toFixed(0), '縁の白線の色にじみを消す']],
+  hand: [['camFov', 'カメラの画角', 50, 90, 1, v => v.toFixed(0) + '°', '手の位置と映像がずれるときに'],
+         ['ptDist', 'パススルーの距離', .3, 2, .05, v => v.toFixed(2) + ' m', '現実映像を置く奥行き'],
+         ['depthK', '手の奥行き補正', .6, 1.6, .05, v => '×' + v.toFixed(2), '手が実際より遠い/近いときに'],
+         ['dwell', '見つめて決定する時間', .6, 2.5, .1, v => v.toFixed(1) + ' 秒', '手が見えないときの操作']],
+  view: [['bright', '明るさ', .6, 1.4, .05, v => '×' + v.toFixed(2), ''],
+         ['scale', '描画解像度', .6, 1.4, .1, v => '×' + v.toFixed(1), '下げると軽くなります'],
+         ['guide', '中央ガイド線', 0, 1, 1, v => v ? '表示' : '非表示', 'ケースの仕切りに合わせる線']]
+};
+let tab = 'lens';
+const tuneUI = new Panel(1.2, .72, 1600, 960, (c, p, hid) => {
+  c.fillStyle = C.bg; rr(c, 0, 0, 1600, 960, 44); c.fill();
+  c.textBaseline = 'alphabetic'; c.textAlign = 'left'; c.fillStyle = C.fg; c.font = fnt(800, 44); c.fillText('調整', 64, 96);
+  TABS.forEach(([id, name], i) => pill(c, p, hid, 't' + id, 300 + i * 270, 46, 250, 72, name, () => { tab = id; }, { active: tab === id }));
+  pill(c, p, hid, 'back', 1316, 46, 220, 72, '完了', () => enterMode('home'), { primary: true });
+  ROWS[tab].forEach(([k, name, lo, hi, st, fmt, note], i) => {
+    const y = 150 + i * 140, val = k === 'screenW' ? screenWmm() : S[k];
+    c.fillStyle = C.card; rr(c, 64, y, 1472, 124, 28); c.fill();
+    c.fillStyle = C.fg; c.font = fnt(700, 34); c.textAlign = 'left'; c.fillText(name, 104, y + 56);
+    c.fillStyle = C.mut; c.font = fnt(500, 22); c.fillText(note, 104, y + 96);
+    if (hi - lo === 1 && st === 1) { pill(c, p, hid, 'k' + k, 1196, y + 22, 300, 80, fmt(val), () => setS(k, S[k] ? 0 : 1), { active: !!S[k] }); return; }
+    const t = (val - lo) / (hi - lo); c.fillStyle = 'rgba(255,255,255,.1)'; rr(c, 640, y + 57, 360, 10, 5); c.fill(); c.fillStyle = C.ac; rr(c, 640, y + 57, Math.max(10, 360 * t), 10, 5); c.fill();
+    const adj = d => () => { const cur = k === 'screenW' ? screenWmm() : S[k]; let v = Math.round((cur + d * st) / st) * st; setS(k, +Math.min(hi, Math.max(lo, v)).toFixed(4)); };
+    pill(c, p, hid, 'm' + k, 1040, y + 22, 96, 80, '−', adj(-1), { repeat: true, size: 44 });
+    c.fillStyle = C.fg; c.font = fnt(750, 34); c.textAlign = 'center'; c.fillText(fmt(val), 1268, y + 75);
+    pill(c, p, hid, 'p' + k, 1400, y + 22, 96, 80, '+', adj(1), { repeat: true, size: 44 });
+  });
+  c.textAlign = 'left'; c.fillStyle = C.mut; c.font = fnt(500, 22);
+  c.fillText('奥のグリッドと手前の柱を見ながら調整します。変更はすぐ反映・自動保存されます。', 64, 922);
+  pill(c, p, hid, 'reset', 1236, 880, 300, 64, '初期値に戻す', () => { Object.keys(DEF).forEach(k => { if (ROWS[tab].some(r => r[0] === k)) setS(k, DEF[k]); }); }, { size: 24 });
+});
+tuneUI.keyFn = () => tab;
+// 調整用の基準物:2.4m先のグリッド壁 + 0.6m・1.2m先の目印
+const calib = new THREE.Group(); scene.add(calib); calib.visible = false;
+{
+  const pts = [], W = 2.4, Hh = 1.6;
+  for (let x = -W / 2; x <= W / 2 + 1e-6; x += .1) pts.push(x, -Hh / 2, 0, x, Hh / 2, 0);
+  for (let y = -Hh / 2; y <= Hh / 2 + 1e-6; y += .1) pts.push(-W / 2, y, 0, W / 2, y, 0);
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  calib.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xf3efe6, transparent: true, opacity: .55 })));
+  [[-.5, 1.8, 0xe2775a], [.45, 1.2, 0x6aa2d6]].forEach(([x, z, col]) => { const m = new THREE.Mesh(new THREE.CylinderGeometry(.03, .03, .5, 24), new THREE.MeshStandardMaterial({ color: col })); m.position.set(x * .5, -.35, z); calib.add(m); });
+}
+subs.push(k => { if (k === 'camFov' || k === 'ptDist') updatePassthrough(); if (k === 'scale') sizeTargets(); });
+
+/* =========================================================
+   メインループ
+   ========================================================= */
+let W = 1, H = 1, last = performance.now(), fps = 60, oriInit = false;
+function sizeTargets() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  W = renderer.domElement.width; H = renderer.domElement.height;
+  const k = 1.15 * S.scale;   // 歪み補正で中央が拡大されるので少し大きめに描く
+  const ew = Math.max(16, Math.round(W / 2 * k)), eh = Math.max(16, Math.round(H * k));
+  rtL.setSize(ew, eh); rtR.setSize(ew, eh);
+  $('rot').style.display = VR_MODE && innerHeight > innerWidth ? 'flex' : 'none';
+}
+addEventListener('resize', () => setTimeout(sizeTargets, 120));
+addEventListener('orientationchange', () => setTimeout(sizeTargets, 300));
+sizeTargets();
+if (VR_MODE && !S.screenW) toast('画面の中央線をケースの仕切りに合わせてください');
+
+function frame(t) {
+  const dt = Math.min(.05, (t - last) / 1000); last = t; fps = fps * .95 + (1 / Math.max(dt, 1e-3)) * .05;
+  updateHead();
+  if (ori && !oriInit) { oriInit = true; yawOff -= headYaw(); updateHead(); head.updateMatrixWorld(true); layoutForMode(); }
+  eyeL.position.set(-S.ipd / 2000, EYE_OFF.y, EYE_OFF.z); eyeR.position.set(S.ipd / 2000, EYE_OFF.y, EYE_OFF.z);
+  mono.aspect = W / H; mono.updateProjectionMatrix();
+  updatePassthrough();
+  head.updateMatrixWorld(true);
+  pumpHands(); solveHand(dt); drawHand();
+  const inp = updateInput(dt, t);
+  if (mode === 'sketch') sketchTick(inp);
+  if (mode === 'grab') grabTick(inp, dt);
+  if (mode === 'pop') popTick(inp, dt);
+  updateDock(); updateToast(dt);
+  panels.forEach(p => { if (p.visible) p.refresh(); });
+
+  renderer.setRenderTarget(null); renderer.setScissorTest(false); renderer.setViewport(0, 0, W / renderer.getPixelRatio(), H / renderer.getPixelRatio());
+  if (VR_MODE) {
+    const mmpp = screenWmm() / W;
+    const frL = eyeFrustum(0, W, H, mmpp), frR = eyeFrustum(1, W, H, mmpp);
+    setEye(eyeL, frL); setEye(eyeR, frR);
+    [[eyeL, rtL], [eyeR, rtR]].forEach(([cam, rt]) => { renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 1); renderer.clear(); renderer.render(scene, cam); });
+    renderer.setRenderTarget(null); renderer.clear();
+    const u = post.uniforms;
+    u.res.value.set(W, H); u.mmpp.value = mmpp; u.ipd.value = S.ipd; u.lensY.value = S.lensY;
+    u.K.value.set(K1 * S.dist, K2 * S.dist); u.ca.value = S.ca; u.bright.value = S.bright; u.guide.value = (S.guide || mode === 'tune') ? 1 : 0;
+    u.frL.value.set(frL[0], frL[1], frL[2], frL[3]); u.frR.value.set(frR[0], frR[1], frR[2], frR[3]);
+    renderer.render(postScene, postCam);
+  } else {
+    renderer.setClearColor(0x000000, 1); renderer.clear();
+    canvas.style.filter = S.bright !== 1 ? 'brightness(' + S.bright + ')' : '';
+    renderer.render(scene, mono);
+  }
+  requestAnimationFrame(frame);
+}
+updateHead(); head.updateMatrixWorld(true);
+enterMode('home');
+window.HAKO.mode = m => enterMode(m);
+initHands();
+if (camErr) toast(camErr.split('。')[0]);
+requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
